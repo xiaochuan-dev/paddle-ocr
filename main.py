@@ -17,7 +17,7 @@ REPO_ID = "xiaochuan-dev/raw-pdf"
 REPO_TYPE = "dataset"
 
 # Hugging Face 数据集中的 PDF 完整路径
-PDF_REPO_PATH = "26李林880题-试题册（数一）.pdf"
+PDF_REPO_PATH = "26李艳芳900题-数一习题册.pdf"
 
 # Hugging Face Token，公开数据集留空
 HF_TOKEN = None
@@ -40,7 +40,7 @@ CROP_PADDING_X = 0.025
 CROP_PADDING_Y = 0.08
 
 # 公式识别批量大小
-BATCH_SIZE = 32
+BATCH_SIZE = 128
 
 # 输出目录
 PDF_DIR = Path("./data/pdf")
