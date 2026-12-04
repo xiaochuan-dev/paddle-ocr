@@ -16,26 +16,26 @@ from paddleocr import LayoutDetection, FormulaRecognition
 REPO_ID = "xiaochuan-dev/raw-pdf"
 REPO_TYPE = "dataset"
 
-# Hugging Face 中 PDF 的完整相对路径
+# Hugging Face 数据集中的 PDF 完整路径
 PDF_REPO_PATH = "26李林880题-试题册（数一）.pdf"
 
-# Hugging Face Token，公开数据集不需要
+# Hugging Face Token，公开数据集留空
 HF_TOKEN = None
 
 # GPU
 DEVICE = "gpu:0"
 
-# PDF 渲染 DPI
+# PDF 渲染分辨率
 RENDER_DPI = 250
 
-# 模型配置
+# 模型
 LAYOUT_MODEL_NAME = "PP-DocLayout-L"
 FORMULA_MODEL_NAME = "PP-FormulaNet_plus-M"
 
-# 检测置信度
+# 公式检测阈值
 DETECTION_THRESHOLD = 0.35
 
-# 裁剪边界扩展比例
+# 裁剪边界扩展
 CROP_PADDING_X = 0.025
 CROP_PADDING_Y = 0.08
 
@@ -50,17 +50,20 @@ LABEL_DIR = Path("./data/labels")
 # 2. 创建目录
 # ============================================================
 
-for path in [
+for directory in [
     PDF_DIR,
     PAGE_DIR,
     FORMULA_DIR,
     LABEL_DIR,
 ]:
-    path.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
 
 # ============================================================
-# 3. Hugging Face 数据集文件列表
+# 3. 获取 Hugging Face PDF 文件列表
 # ============================================================
 
 def list_pdf_files():
@@ -78,12 +81,12 @@ def list_pdf_files():
         if filename.lower().endswith(".pdf")
     ]
 
-    print("\n========== PDF 文件列表 ==========")
+    print("\n========== 数据集 PDF 文件 ==========")
 
     for index, filename in enumerate(pdf_files):
         print(f"[{index}] {filename}")
 
-    print(f"\nPDF 数量：{len(pdf_files)}")
+    print(f"\n共找到 {len(pdf_files)} 个 PDF")
 
     return pdf_files
 
@@ -98,7 +101,7 @@ def download_pdf():
 
     if PDF_REPO_PATH not in pdf_files:
         raise FileNotFoundError(
-            f"数据集中不存在指定文件：{PDF_REPO_PATH}"
+            f"数据集中不存在：{PDF_REPO_PATH}"
         )
 
     filename = Path(PDF_REPO_PATH).name
@@ -106,10 +109,12 @@ def download_pdf():
     local_path = PDF_DIR / filename
 
     if local_path.exists():
+
         print(f"\n[跳过下载] {local_path}")
+
         return local_path
 
-    print(f"\n[下载 PDF] {PDF_REPO_PATH}")
+    print(f"\n[下载] {PDF_REPO_PATH}")
 
     downloaded_path = hf_hub_download(
         repo_id=REPO_ID,
@@ -152,7 +157,6 @@ def render_pdf(pdf_path):
 
     page_paths = []
 
-    # DPI 转换为缩放系数
     zoom = RENDER_DPI / 72
 
     matrix = pymupdf.Matrix(
@@ -160,7 +164,7 @@ def render_pdf(pdf_path):
         zoom,
     )
 
-    print("\n========== PyMuPDF PDF 渲染 ==========")
+    print("\n========== PDF 渲染 ==========")
 
     try:
 
@@ -193,13 +197,14 @@ def render_pdf(pdf_path):
             )
 
     finally:
+
         document.close()
 
     return page_paths
 
 
 # ============================================================
-# 6. 初始化 PP-DocLayout 和 PP-FormulaNet
+# 6. 初始化模型
 # ============================================================
 
 def load_models():
@@ -220,13 +225,13 @@ def load_models():
         device=DEVICE,
     )
 
-    print("[完成] 模型初始化完成")
+    print("[完成] 模型加载完成")
 
     return layout_model, formula_model
 
 
 # ============================================================
-# 7. 解析模型 JSON
+# 7. 解析模型返回结果
 # ============================================================
 
 def get_result_dict(result):
@@ -241,7 +246,6 @@ def get_result_dict(result):
             f"无法解析模型结果：{type(data)}"
         )
 
-    # PaddleOCR 3.x 的结果通常包含 res
     if isinstance(data.get("res"), dict):
         data = data["res"]
 
@@ -252,7 +256,10 @@ def get_result_dict(result):
 # 8. PP-DocLayout 公式检测
 # ============================================================
 
-def detect_formulas(layout_model, image_path):
+def detect_formulas(
+    layout_model,
+    image_path,
+):
 
     results = layout_model.predict(
         input=str(image_path),
@@ -275,7 +282,7 @@ def detect_formulas(layout_model, image_path):
                 item.get("label", "")
             ).strip().lower()
 
-            # 仅提取公式区域
+            # 只保留公式类别
             if label not in {
                 "formula",
                 "inline_formula",
@@ -292,7 +299,10 @@ def detect_formulas(layout_model, image_path):
 
             coordinate = item.get("coordinate")
 
-            if not coordinate or len(coordinate) != 4:
+            if (
+                not coordinate
+                or len(coordinate) != 4
+            ):
                 continue
 
             formula_boxes.append({
@@ -301,7 +311,7 @@ def detect_formulas(layout_model, image_path):
                 "label": label,
             })
 
-    # 阅读顺序排序
+    # 按照阅读顺序排序
     formula_boxes.sort(
         key=lambda item: (
             round(item["coordinate"][1] / 15),
@@ -313,7 +323,7 @@ def detect_formulas(layout_model, image_path):
 
 
 # ============================================================
-# 9. 裁剪公式图片
+# 9. 裁剪公式
 # ============================================================
 
 def crop_formula(
@@ -330,7 +340,7 @@ def crop_formula(
 
     x1, y1, x2, y2 = coordinate
 
-    # 边界扩展
+    # 扩展裁剪区域
     padding_x = (
         x2 - x1
     ) * CROP_PADDING_X
@@ -421,7 +431,7 @@ def save_label(
 
 
 # ============================================================
-# 12. 处理指定 PDF
+# 12. 处理 PDF
 # ============================================================
 
 def process_pdf():
@@ -445,13 +455,13 @@ def process_pdf():
         exist_ok=True,
     )
 
-    # 渲染 PDF
+    # PDF 渲染
     page_paths = render_pdf(pdf_path)
 
     # 初始化模型
     layout_model, formula_model = load_models()
 
-    # 统计
+    # 统计信息
     stats = {
         "pdf": str(pdf_path),
         "total_pages": len(page_paths),
@@ -459,40 +469,60 @@ def process_pdf():
         "cropped": 0,
         "recognized": 0,
         "failed": 0,
+        "pages": {},
     }
-
-    # PDF 全局公式编号
-    formula_index = 0
 
     print("\n========== 开始公式检测与识别 ==========")
 
+    # ========================================================
+    # 逐页处理
+    # ========================================================
+
     for page_index, page_path in enumerate(page_paths):
 
+        # PDF 实际页码，从 1 开始
         page_number = page_index + 1
 
         print(
-            f"\n========== 第 {page_number} 页 =========="
+            f"\n========== PDF 第 {page_number} 页 =========="
         )
 
-        # 公式检测
+        # 每页单独编号
+        formula_index = 0
+
+        # 检测公式
         boxes = detect_formulas(
             layout_model,
             page_path,
         )
 
         print(
-            f"[检测] 找到 {len(boxes)} 个公式区域"
+            f"[检测] 当前页找到 {len(boxes)} 个公式"
         )
 
-        for box_index, item in enumerate(boxes):
+        stats["pages"][str(page_number)] = {
+            "detected": len(boxes),
+            "cropped": 0,
+            "recognized": 0,
+            "failed": 0,
+        }
+
+        # ====================================================
+        # 逐个公式处理
+        # ====================================================
+
+        for item in boxes:
+
+            # 当前页公式编号
+            formula_index += 1
 
             stats["detected"] += 1
 
-            # 使用全局连续编号
-            next_index = formula_index + 1
+            # 命名规则：
+            # PDF名称_page_PDF实际页码_当前页公式序号
 
             base_name = (
-                f"{pdf_name}_page_{next_index}"
+                f"{pdf_name}_page_{page_number}_{formula_index}"
             )
 
             image_path = (
@@ -507,7 +537,10 @@ def process_pdf():
                 f"\n[公式] {base_name}"
             )
 
+            # -----------------------------------------------
             # 裁剪
+            # -----------------------------------------------
+
             try:
 
                 success = crop_formula(
@@ -519,22 +552,23 @@ def process_pdf():
                 if not success:
 
                     stats["failed"] += 1
+                    stats["pages"][str(page_number)]["failed"] += 1
 
                     print("[失败] 公式裁剪失败")
 
                     continue
 
-                formula_index = next_index
-
                 stats["cropped"] += 1
+                stats["pages"][str(page_number)]["cropped"] += 1
 
                 print(
-                    f"[裁剪完成] {image_path}"
+                    f"[裁剪成功] {image_path}"
                 )
 
             except Exception as error:
 
                 stats["failed"] += 1
+                stats["pages"][str(page_number)]["failed"] += 1
 
                 print(
                     f"[裁剪错误] {error}"
@@ -542,7 +576,10 @@ def process_pdf():
 
                 continue
 
-            # 公式识别
+            # -----------------------------------------------
+            # 识别
+            # -----------------------------------------------
+
             try:
 
                 latex = recognize_formula(
@@ -553,6 +590,7 @@ def process_pdf():
                 if not latex:
 
                     stats["failed"] += 1
+                    stats["pages"][str(page_number)]["failed"] += 1
 
                     print("[警告] 识别结果为空")
 
@@ -565,9 +603,10 @@ def process_pdf():
                 )
 
                 stats["recognized"] += 1
+                stats["pages"][str(page_number)]["recognized"] += 1
 
                 print(
-                    f"[识别完成] {label_path}"
+                    f"[识别成功] {label_path}"
                 )
 
                 print(
@@ -577,6 +616,7 @@ def process_pdf():
             except Exception as error:
 
                 stats["failed"] += 1
+                stats["pages"][str(page_number)]["failed"] += 1
 
                 print(
                     f"[识别错误] {error}"
@@ -597,6 +637,10 @@ def process_pdf():
         encoding="utf-8",
     )
 
+    # ========================================================
+    # 输出统计
+    # ========================================================
+
     print("\n========== 全部处理完成 ==========")
 
     print(f"PDF：{pdf_path}")
@@ -606,8 +650,12 @@ def process_pdf():
     print(f"识别成功：{stats['recognized']}")
     print(f"失败数量：{stats['failed']}")
 
-    print(f"\n公式图片目录：{formula_dir}")
+    print(f"\nPDF 目录：{PDF_DIR}")
+    print(f"页面目录：{PAGE_DIR / pdf_name}")
+    print(f"公式图片目录：{formula_dir}")
     print(f"公式标签目录：{label_dir}")
+
+    print(f"\n统计文件：{stats_path}")
 
 
 # ============================================================
