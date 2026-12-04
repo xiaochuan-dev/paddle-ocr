@@ -39,6 +39,9 @@ DETECTION_THRESHOLD = 0.35
 CROP_PADDING_X = 0.025
 CROP_PADDING_Y = 0.08
 
+# 公式识别批量大小
+BATCH_SIZE = 32
+
 # 输出目录
 PDF_DIR = Path("./data/pdf")
 PAGE_DIR = Path("./data/pages")
@@ -192,8 +195,7 @@ def render_pdf(pdf_path):
             page_paths.append(output_path)
 
             print(
-                f"[渲染] {page_number}/{total_pages} "
-                f"{output_path}"
+                f"[渲染] {page_number}/{total_pages}"
             )
 
     finally:
@@ -282,7 +284,6 @@ def detect_formulas(
                 item.get("label", "")
             ).strip().lower()
 
-            # 只保留公式类别
             if label not in {
                 "formula",
                 "inline_formula",
@@ -311,7 +312,7 @@ def detect_formulas(
                 "label": label,
             })
 
-    # 按照阅读顺序排序
+    # 阅读顺序排序
     formula_boxes.sort(
         key=lambda item: (
             round(item["coordinate"][1] / 15),
@@ -385,10 +386,10 @@ def crop_formula(
 
 
 # ============================================================
-# 10. PP-FormulaNet 公式识别
+# 10. 单张公式识别（批量失败时备用）
 # ============================================================
 
-def recognize_formula(
+def recognize_single(
     formula_model,
     image_path,
 ):
@@ -407,16 +408,62 @@ def recognize_formula(
             "",
         )
 
-        if latex is None:
-            return ""
-
-        return str(latex).strip()
+        return str(latex).strip() if latex else ""
 
     return ""
 
 
 # ============================================================
-# 11. 保存 LaTeX
+# 11. 批量公式识别
+# ============================================================
+
+def recognize_batch(
+    formula_model,
+    tasks,
+):
+
+    image_paths = [
+        str(item["image_path"])
+        for item in tasks
+    ]
+
+    # 一次提交多张图片
+    results = formula_model.predict(
+        input=image_paths,
+        batch_size=BATCH_SIZE,
+    )
+
+    results = list(results)
+
+    if len(results) != len(tasks):
+
+        raise RuntimeError(
+            f"批量识别结果数量不匹配："
+            f"输入 {len(tasks)} 张，"
+            f"输出 {len(results)} 条"
+        )
+
+    outputs = []
+
+    # 按输入顺序对应输出
+    for result in results:
+
+        data = get_result_dict(result)
+
+        latex = data.get(
+            "rec_formula",
+            "",
+        )
+
+        outputs.append(
+            str(latex).strip() if latex else ""
+        )
+
+    return outputs
+
+
+# ============================================================
+# 12. 保存识别结果
 # ============================================================
 
 def save_label(
@@ -431,7 +478,302 @@ def save_label(
 
 
 # ============================================================
-# 12. 处理 PDF
+# 13. 第一阶段：遍历所有页面并裁剪全部公式
+# ============================================================
+
+def detect_and_crop_all(
+    layout_model,
+    page_paths,
+    pdf_name,
+    formula_dir,
+):
+
+    tasks = []
+
+    stats = {
+        "detected": 0,
+        "cropped": 0,
+        "failed": 0,
+        "pages": {},
+    }
+
+    print("\n")
+    print("=" * 60)
+    print("第一阶段：检测并裁剪全部公式")
+    print("=" * 60)
+
+    for page_index, page_path in enumerate(page_paths):
+
+        page_number = page_index + 1
+
+        print(
+            f"\n[页面] {page_number}/{len(page_paths)}"
+        )
+
+        # 检测当前页全部公式
+        boxes = detect_formulas(
+            layout_model,
+            page_path,
+        )
+
+        print(
+            f"[检测] 找到 {len(boxes)} 个公式"
+        )
+
+        # 每页独立编号
+        formula_index = 0
+
+        stats["pages"][str(page_number)] = {
+            "detected": len(boxes),
+            "cropped": 0,
+            "failed": 0,
+            "recognized": 0,
+        }
+
+        for item in boxes:
+
+            formula_index += 1
+
+            stats["detected"] += 1
+
+            # PDF名称_page_PDF页码_页内公式序号
+            base_name = (
+                f"{pdf_name}_page_"
+                f"{page_number}_{formula_index}"
+            )
+
+            image_path = (
+                formula_dir / f"{base_name}.png"
+            )
+
+            label_path = (
+                LABEL_DIR / pdf_name / f"{base_name}.txt"
+            )
+
+            try:
+
+                success = crop_formula(
+                    page_path,
+                    item["coordinate"],
+                    image_path,
+                )
+
+                if not success:
+
+                    stats["failed"] += 1
+
+                    stats["pages"][
+                        str(page_number)
+                    ]["failed"] += 1
+
+                    continue
+
+                stats["cropped"] += 1
+
+                stats["pages"][
+                    str(page_number)
+                ]["cropped"] += 1
+
+                # 记录图片和对应标签路径
+                tasks.append({
+                    "page_number": page_number,
+                    "formula_index": formula_index,
+                    "image_path": image_path,
+                    "label_path": label_path,
+                })
+
+            except Exception as error:
+
+                stats["failed"] += 1
+
+                stats["pages"][
+                    str(page_number)
+                ]["failed"] += 1
+
+                print(
+                    f"[裁剪失败] {base_name}: {error}"
+                )
+
+        print(
+            f"[完成] 第 {page_number} 页，"
+            f"成功裁剪 "
+            f"{stats['pages'][str(page_number)]['cropped']} 个"
+        )
+
+    print("\n========== 第一阶段完成 ==========")
+
+    print(f"检测总数：{stats['detected']}")
+    print(f"裁剪成功：{stats['cropped']}")
+    print(f"裁剪失败：{stats['failed']}")
+
+    return tasks, stats
+
+
+# ============================================================
+# 14. 第二阶段：批量识别所有公式
+# ============================================================
+
+def recognize_all(
+    formula_model,
+    tasks,
+    stats,
+):
+
+    total = len(tasks)
+
+    if total == 0:
+
+        print("\n[提示] 没有需要识别的公式")
+
+        return
+
+    print("\n")
+    print("=" * 60)
+    print("第二阶段：批量识别全部公式")
+    print("=" * 60)
+
+    print(f"公式总数：{total}")
+    print(f"批量大小：{BATCH_SIZE}")
+    print(
+        f"预计批次数："
+        f"{(total + BATCH_SIZE - 1) // BATCH_SIZE}"
+    )
+
+    batch_count = (
+        total + BATCH_SIZE - 1
+    ) // BATCH_SIZE
+
+    for batch_index in range(batch_count):
+
+        start = batch_index * BATCH_SIZE
+
+        end = min(
+            start + BATCH_SIZE,
+            total,
+        )
+
+        batch_tasks = tasks[start:end]
+
+        print(
+            f"\n[批次] {batch_index + 1}/{batch_count} "
+            f"图片 {start + 1}-{end}/{total}"
+        )
+
+        # ----------------------------------------------------
+        # 批量推理
+        # ----------------------------------------------------
+
+        try:
+
+            latex_results = recognize_batch(
+                formula_model,
+                batch_tasks,
+            )
+
+            # 保存结果
+            for task, latex in zip(
+                batch_tasks,
+                latex_results,
+            ):
+
+                if not latex:
+
+                    stats["failed"] += 1
+
+                    stats["pages"][
+                        str(task["page_number"])
+                    ]["failed"] += 1
+
+                    print(
+                        f"[空结果] {task['image_path'].name}"
+                    )
+
+                    continue
+
+                save_label(
+                    latex,
+                    task["label_path"],
+                )
+
+                stats["recognized"] += 1
+
+                stats["pages"][
+                    str(task["page_number"])
+                ]["recognized"] += 1
+
+                print(
+                    f"[成功] {task['image_path'].name}"
+                )
+
+        # ----------------------------------------------------
+        # 批量推理失败时，回退到单张识别
+        # ----------------------------------------------------
+
+        except Exception as error:
+
+            print(
+                f"[批量识别异常] {error}"
+            )
+
+            print(
+                "[备用模式] 当前批次改为逐张识别"
+            )
+
+            for task in batch_tasks:
+
+                try:
+
+                    latex = recognize_single(
+                        formula_model,
+                        task["image_path"],
+                    )
+
+                    if not latex:
+
+                        stats["failed"] += 1
+
+                        stats["pages"][
+                            str(task["page_number"])
+                        ]["failed"] += 1
+
+                        continue
+
+                    save_label(
+                        latex,
+                        task["label_path"],
+                    )
+
+                    stats["recognized"] += 1
+
+                    stats["pages"][
+                        str(task["page_number"])
+                    ]["recognized"] += 1
+
+                    print(
+                        f"[成功] {task['image_path'].name}"
+                    )
+
+                except Exception as single_error:
+
+                    stats["failed"] += 1
+
+                    stats["pages"][
+                        str(task["page_number"])
+                    ]["failed"] += 1
+
+                    print(
+                        f"[识别失败] "
+                        f"{task['image_path'].name}: "
+                        f"{single_error}"
+                    )
+
+        print(
+            f"[进度] 已完成 {end}/{total}"
+        )
+
+
+# ============================================================
+# 15. 处理指定 PDF
 # ============================================================
 
 def process_pdf():
@@ -472,155 +814,31 @@ def process_pdf():
         "pages": {},
     }
 
-    print("\n========== 开始公式检测与识别 ==========")
-
     # ========================================================
-    # 逐页处理
+    # 第一阶段：先裁剪所有公式
     # ========================================================
 
-    for page_index, page_path in enumerate(page_paths):
+    tasks, crop_stats = detect_and_crop_all(
+        layout_model=layout_model,
+        page_paths=page_paths,
+        pdf_name=pdf_name,
+        formula_dir=formula_dir,
+    )
 
-        # PDF 实际页码，从 1 开始
-        page_number = page_index + 1
+    stats["detected"] = crop_stats["detected"]
+    stats["cropped"] = crop_stats["cropped"]
+    stats["failed"] = crop_stats["failed"]
+    stats["pages"] = crop_stats["pages"]
 
-        print(
-            f"\n========== PDF 第 {page_number} 页 =========="
-        )
+    # ========================================================
+    # 第二阶段：批量识别
+    # ========================================================
 
-        # 每页单独编号
-        formula_index = 0
-
-        # 检测公式
-        boxes = detect_formulas(
-            layout_model,
-            page_path,
-        )
-
-        print(
-            f"[检测] 当前页找到 {len(boxes)} 个公式"
-        )
-
-        stats["pages"][str(page_number)] = {
-            "detected": len(boxes),
-            "cropped": 0,
-            "recognized": 0,
-            "failed": 0,
-        }
-
-        # ====================================================
-        # 逐个公式处理
-        # ====================================================
-
-        for item in boxes:
-
-            # 当前页公式编号
-            formula_index += 1
-
-            stats["detected"] += 1
-
-            # 命名规则：
-            # PDF名称_page_PDF实际页码_当前页公式序号
-
-            base_name = (
-                f"{pdf_name}_page_{page_number}_{formula_index}"
-            )
-
-            image_path = (
-                formula_dir / f"{base_name}.png"
-            )
-
-            label_path = (
-                label_dir / f"{base_name}.txt"
-            )
-
-            print(
-                f"\n[公式] {base_name}"
-            )
-
-            # -----------------------------------------------
-            # 裁剪
-            # -----------------------------------------------
-
-            try:
-
-                success = crop_formula(
-                    page_path,
-                    item["coordinate"],
-                    image_path,
-                )
-
-                if not success:
-
-                    stats["failed"] += 1
-                    stats["pages"][str(page_number)]["failed"] += 1
-
-                    print("[失败] 公式裁剪失败")
-
-                    continue
-
-                stats["cropped"] += 1
-                stats["pages"][str(page_number)]["cropped"] += 1
-
-                print(
-                    f"[裁剪成功] {image_path}"
-                )
-
-            except Exception as error:
-
-                stats["failed"] += 1
-                stats["pages"][str(page_number)]["failed"] += 1
-
-                print(
-                    f"[裁剪错误] {error}"
-                )
-
-                continue
-
-            # -----------------------------------------------
-            # 识别
-            # -----------------------------------------------
-
-            try:
-
-                latex = recognize_formula(
-                    formula_model,
-                    image_path,
-                )
-
-                if not latex:
-
-                    stats["failed"] += 1
-                    stats["pages"][str(page_number)]["failed"] += 1
-
-                    print("[警告] 识别结果为空")
-
-                    continue
-
-                # 保存 LaTeX
-                save_label(
-                    latex,
-                    label_path,
-                )
-
-                stats["recognized"] += 1
-                stats["pages"][str(page_number)]["recognized"] += 1
-
-                print(
-                    f"[识别成功] {label_path}"
-                )
-
-                print(
-                    f"[LaTeX] {latex[:200]}"
-                )
-
-            except Exception as error:
-
-                stats["failed"] += 1
-                stats["pages"][str(page_number)]["failed"] += 1
-
-                print(
-                    f"[识别错误] {error}"
-                )
+    recognize_all(
+        formula_model=formula_model,
+        tasks=tasks,
+        stats=stats,
+    )
 
     # ========================================================
     # 保存统计信息
@@ -641,7 +859,10 @@ def process_pdf():
     # 输出统计
     # ========================================================
 
-    print("\n========== 全部处理完成 ==========")
+    print("\n")
+    print("=" * 60)
+    print("全部处理完成")
+    print("=" * 60)
 
     print(f"PDF：{pdf_path}")
     print(f"总页数：{stats['total_pages']}")
@@ -654,12 +875,11 @@ def process_pdf():
     print(f"页面目录：{PAGE_DIR / pdf_name}")
     print(f"公式图片目录：{formula_dir}")
     print(f"公式标签目录：{label_dir}")
-
-    print(f"\n统计文件：{stats_path}")
+    print(f"统计文件：{stats_path}")
 
 
 # ============================================================
-# 13. 程序入口
+# 16. 程序入口
 # ============================================================
 
 if __name__ == "__main__":
